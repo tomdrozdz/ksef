@@ -66,16 +66,12 @@ pub fn get_input(prompt: &str) -> Result<String> {
         channel: sender,
     };
 
-    iced::application(
-        "EnvVar Manager: Input window",
-        InputWindow::update,
-        InputWindow::view,
-    )
-    .window_size(Size::new(900.0, 120.0))
-    .centered()
-    .level(Level::AlwaysOnTop)
-    .theme(|_| Theme::Dark)
-    .run_with(|| (input_window, Task::done(Message::FocusInput)))?;
+    iced::application("KSeF Manager", InputWindow::update, InputWindow::view)
+        .window_size(Size::new(900.0, 120.0))
+        .centered()
+        .level(Level::AlwaysOnTop)
+        .theme(|_| Theme::Dark)
+        .run_with(|| (input_window, Task::done(Message::FocusInput)))?;
 
     let output = receiver
         .recv()
