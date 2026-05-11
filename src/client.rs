@@ -5,7 +5,6 @@ use openssl::hash::MessageDigest;
 use openssl::pkey::PKey;
 use openssl::sign::Signer;
 use openssl::x509::X509;
-use reqwest::StatusCode;
 use serde::Deserialize;
 use std::path::PathBuf;
 use xmloxide::{
@@ -19,9 +18,9 @@ const KSEF_BASE_URL: &str = "https://api.ksef.mf.gov.pl/v2";
 #[serde(rename_all = "camelCase")]
 struct ChallengeResponse {
     challenge: String,
-    timestamp: String,
-    timestamp_ms: u64,
-    client_ip: String,
+    // timestamp: String,
+    // timestamp_ms: u64,
+    // client_ip: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,6 +35,28 @@ struct AuthToken {
 struct SignatureResponse {
     reference_number: String,
     authentication_token: AuthToken,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthStatus {
+    code: u32,
+    description: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthStatusResponse {
+    // start_date: String,
+    // authentication_method: String,
+    status: AuthStatus,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthRedeemResponse {
+    access_token: AuthToken,
+    refresh_token: AuthToken,
 }
 
 fn canonicalize_xml(xml: &str) -> Result<String> {
@@ -78,19 +99,17 @@ impl KsefClient {
     }
 
     pub async fn authenticate(&self) -> Result<()> {
-        let res = self
+        let challenge = self
             .client
             .post(format!("{KSEF_BASE_URL}/auth/challenge"))
             .send()
             .await?
+            .error_for_status()?
             .json::<ChallengeResponse>()
             .await?;
 
-        dbg!("Received challenge: {:?}", &res);
-
-        let signed_xml = self.xades_enveloped_challenge(&res.challenge)?;
-
-        let auth_res = self
+        let signed_xml = self.xades_enveloped_challenge(&challenge.challenge)?;
+        let xades_response = self
             .client
             .post(format!("{KSEF_BASE_URL}/auth/xades-signature"))
             .header("Content-Type", "application/xml")
@@ -99,32 +118,56 @@ impl KsefClient {
             .send()
             .await?;
 
-        if auth_res.status() == StatusCode::ACCEPTED {
-            let auth_res = auth_res.json::<SignatureResponse>().await?;
-            dbg!("Received auth response: {:?}", &auth_res);
-        } else {
-            let status = auth_res.status();
-            let text = auth_res.text().await?;
-
-            dbg!(
-                "Auth request failed with status {:?} and body: {}",
-                status,
-                &text
-            );
-
-            return Err(anyhow!(
-                "Authentication failed with status {:?}: {}",
-                status,
-                &text
-            ));
+        if !xades_response.status().is_success() {
+            let status = xades_response.status();
+            let text = xades_response.text().await.unwrap_or_default();
+            return Err(anyhow!("XAdES signature failed ({status:?}): {text}"));
         }
 
-        // let final_tokens = self.client.post(format!("{KSEF_BASE_URL}/auth/token/redeem"))
-        //     .header("Authorization", format!("Bearer {}", temp_token))
-        //     .send()
-        //     .await?
-        //     .json::<AuthOperationStatusResponse>()
-        //     .await?;
+        let signature = xades_response.json::<SignatureResponse>().await?;
+        let status_url = format!("{KSEF_BASE_URL}/auth/{}", signature.reference_number);
+        let redeem_token = format!("Bearer {}", signature.authentication_token.token);
+
+        for _ in 0..30 {
+            let auth_status = self
+                .client
+                .get(&status_url)
+                .header("Authorization", &redeem_token)
+                .header("X-Error-Format", "problem-details")
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<AuthStatusResponse>()
+                .await?;
+
+            // In progress
+
+            match auth_status.status.code {
+                100 => tokio::time::sleep(std::time::Duration::from_secs(1)).await, // In progress
+                200 => break,                                                       // Success
+                _ => {
+                    return Err(anyhow!(
+                        "Authentication failed ({}): {}",
+                        auth_status.status.code,
+                        auth_status.status.description
+                    ));
+                }
+            }
+        }
+
+        let redeem = self
+            .client
+            .post(format!("{KSEF_BASE_URL}/auth/token/redeem"))
+            .header("Authorization", &redeem_token)
+            .header("X-Error-Format", "problem-details")
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<AuthRedeemResponse>()
+            .await?;
+
+        dbg!("Response: {:?}", redeem);
+        // TODO: Store tokens, add refresh logic.
 
         Ok(())
     }
