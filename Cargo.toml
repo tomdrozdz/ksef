@@ -2,21 +2,28 @@
 name = "ksef"
 version = "0.1.0"
 edition = "2024"
+default-run = "ksef"
 
 [dependencies]
 anyhow = "1.0"
 base64 = "0.22"
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
 dirs = "6.0"
 env_logger = "0.11"
-iced = "0.14"
+iced = { version = "0.14", default-features = false, features = ["tokio", "tiny-skia", "wgpu", "crisp", "web-colors", "thread-pool"] }
 log = "0.4"
+keyring = { version = "3", features = ["windows-native"] }
 openssl = { version = "0.10", features = ["vendored"] }
-reqwest = { version = "0.13", features = ["json"] }
+reqwest = { version = "0.13", features = ["json", "query"] }
+roxmltree = "0.20"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
-tokio = { version = "1.52", features = ["rt-multi-thread", "macros"] }
+serde_json = "1.0"
+tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "time", "sync"] }
 toml = "1.1"
 xmloxide = { version = "0.4", default-features = false }
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -25,5 +32,10 @@ pedantic = { level = "warn", priority = -1 }
 cast-lossless = "allow"
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
 cast_sign_loss = "allow"
+large-enum-variant = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
 unused_self = "allow"
