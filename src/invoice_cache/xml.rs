@@ -139,6 +139,20 @@ impl InvoiceCache {
         Ok(None)
     }
 
+    async fn read_cached_xml(
+        &self,
+        invoice: InvoiceMetadata,
+        subject: InvoiceSubject,
+    ) -> Result<(InvoiceMetadata, Option<String>)> {
+        let cache = self.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let xml = cache.cached_xml(&invoice, subject)?;
+            Ok((invoice, xml))
+        })
+        .await?
+    }
+
     pub async fn xml(&self, client: &KsefClient, number: &str) -> Result<String> {
         let filename = Self::invoice_filename(number, "xml")?;
         let row: Option<(String, String)> = open_database(&self.directory)?
@@ -150,23 +164,27 @@ impl InvoiceCache {
             .optional()?;
 
         let Some((role, data)) = row else {
-            return self
-                .unindexed_xml(&filename)?
+            let cache = self.clone();
+
+            return tokio::task::spawn_blocking(move || cache.unindexed_xml(&filename))
+                .await??
                 .context("Invoice metadata is needed to save XML");
         };
 
         let invoice: InvoiceMetadata = serde_json::from_str(&data)?;
         let subject = InvoiceSubject::from_role_name(&role)?;
+        let (invoice, cached) = self.read_cached_xml(invoice, subject).await?;
 
-        if let Some(xml) = self.cached_xml(&invoice, subject)? {
+        if let Some(xml) = cached {
             return Ok(xml);
         }
 
         let _guard = xml_download_lock(&self.directory.join(&filename))?
             .lock_owned()
             .await;
+        let (invoice, cached) = self.read_cached_xml(invoice, subject).await?;
 
-        if let Some(xml) = self.cached_xml(&invoice, subject)? {
+        if let Some(xml) = cached {
             return Ok(xml);
         }
 

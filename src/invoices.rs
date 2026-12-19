@@ -5,6 +5,8 @@ use std::sync::LazyLock;
 use anyhow::{Result, bail};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 
+use futures_util::{StreamExt, stream::FuturesUnordered};
+
 use crate::{
     client::{InvoiceSubject, KsefClient},
     config::Config,
@@ -141,6 +143,27 @@ fn validate_range(from: DateTime<Utc>, to: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+async fn run_pdf_jobs<T>(
+    jobs: impl IntoIterator<Item = impl Future<Output = Result<T>>>,
+    mut finished: impl FnMut(T),
+) -> Result<()> {
+    let mut pending = jobs.into_iter();
+    let mut running: FuturesUnordered<_> =
+        pending.by_ref().take(pdf::MAX_CONCURRENT_PDFS).collect();
+    let mut result = Ok(());
+
+    while let Some(job) = running.next().await {
+        // Keep the first error and drain only jobs already in flight.
+        result = result.and(job.map(&mut finished));
+
+        if result.is_ok() {
+            running.extend(pending.next());
+        }
+    }
+
+    result
+}
+
 impl InvoiceService {
     pub fn new(config: &Config) -> Result<Self> {
         static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -229,11 +252,6 @@ impl InvoiceService {
         self.cache.default_invoice_directory(invoice)
     }
 
-    async fn generate_pdf(&self, xml: &str, number: &str, directory: &Path) -> Result<PathBuf> {
-        pdf::setup(&self.app_dir, false).await?;
-        pdf::generate(&self.app_dir, xml, number, directory).await
-    }
-
     /// Reuse XML already read by the caller when a PDF needs to be generated.
     pub async fn save_pdf_with_xml(
         &self,
@@ -254,8 +272,10 @@ impl InvoiceService {
             None => self.xml(ksef_number).await?,
         };
 
+        pdf::setup(&self.app_dir, false).await?;
+
         Ok(SavedPdf::Created(
-            self.generate_pdf(&xml, ksef_number, directory).await?,
+            pdf::generate(&self.app_dir, Some(xml), ksef_number, directory).await?,
         ))
     }
 
@@ -264,11 +284,66 @@ impl InvoiceService {
         self.save_pdf_with_xml(ksef_number, directory, None).await
     }
 
+    async fn generate_pdfs(
+        &self,
+        pending: Vec<(String, PathBuf)>,
+        xml_in_directory: bool,
+        mut finished: impl FnMut(&str, SavedPdf),
+    ) -> Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        pdf::setup(&self.app_dir, false).await?;
+        let jobs = pending.into_iter().map(|(number, directory)| async move {
+            let xml = if xml_in_directory {
+                None
+            } else {
+                Some(self.xml(&number).await?)
+            };
+            let path = pdf::generate(&self.app_dir, xml, &number, &directory).await?;
+            Ok((number, path))
+        });
+
+        run_pdf_jobs(jobs, |(number, path)| {
+            finished(&number, SavedPdf::Created(path));
+        })
+        .await
+    }
+
+    pub async fn save_pdfs(
+        &self,
+        invoices: &[InvoiceMetadata],
+        output: Option<&Path>,
+        mut finished: impl FnMut(&str, SavedPdf),
+    ) -> Result<()> {
+        let mut pending = Vec::new();
+
+        for invoice in invoices {
+            let number = &invoice.ksef_number;
+            crate::validate_invoice_number(number)?;
+            let directory = match output {
+                Some(path) => path.to_path_buf(),
+                None => self.default_invoice_directory(invoice)?,
+            };
+            let path = directory.join(format!("{number}.pdf"));
+
+            if path.exists() {
+                finished(number, SavedPdf::AlreadyExists(path));
+            } else {
+                pending.push((number.clone(), directory));
+            }
+        }
+
+        self.generate_pdfs(pending, false, finished).await
+    }
+
     async fn export_files(
         &self,
         subject: InvoiceSubject,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
+        pending: &mut Vec<(String, PathBuf)>,
     ) -> Result<BTreeMap<String, PathBuf>> {
         let invoices =
             self.cache
@@ -286,9 +361,7 @@ impl InvoiceService {
             let path = directory.join(format!("{number}.pdf"));
 
             if !path.is_file() {
-                // The batch already validated the number and populated this exact directory.
-                let xml = std::fs::read_to_string(directory.join(format!("{number}.xml")))?;
-                self.generate_pdf(&xml, &number, &directory).await?;
+                pending.push((number.clone(), directory));
             }
 
             files.insert(format!("{number}.pdf"), path);
@@ -303,6 +376,7 @@ impl InvoiceService {
         month: u32,
         directory: &Path,
         force_refresh: bool,
+        mut progress: impl FnMut(usize, usize),
     ) -> Result<MonthlyExport> {
         let start = NaiveDate::from_ymd_opt(year, month, 1)
             .ok_or_else(|| anyhow::anyhow!("Invalid month"))?;
@@ -321,10 +395,23 @@ impl InvoiceService {
             .sync_month(&self.client, from, to, force_refresh)
             .await?;
 
-        let sales_files = self.export_files(InvoiceSubject::Sales, from, to).await?;
-        let purchase_files = self
-            .export_files(InvoiceSubject::Purchases, from, to)
+        let mut pending = Vec::new();
+        let sales_files = self
+            .export_files(InvoiceSubject::Sales, from, to, &mut pending)
             .await?;
+        let purchase_files = self
+            .export_files(InvoiceSubject::Purchases, from, to, &mut pending)
+            .await?;
+
+        let total = sales_files.len() + purchase_files.len();
+        let mut completed = total - pending.len();
+        progress(completed, total);
+
+        self.generate_pdfs(pending, true, |_, _| {
+            completed += 1;
+            progress(completed, total);
+        })
+        .await?;
 
         publish_archives(
             &sales_output,
@@ -349,6 +436,56 @@ pub fn invoice_period_start(now: DateTime<Utc>, days: u16) -> DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pdf_queue_runs_four_jobs_at_a_time() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let jobs = (0..13).map(|_| {
+            let active = active.clone();
+            let peak = peak.clone();
+
+            async move {
+                let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(count, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+
+        let mut completed = 0;
+        run_pdf_jobs(jobs, |()| completed += 1).await.unwrap();
+
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        assert_eq!(completed, 13);
+    }
+
+    #[tokio::test]
+    async fn failed_pdf_job_stops_scheduling_and_drains_running_jobs() {
+        let jobs = (0..10).map(|index| async move {
+            if index == 0 {
+                bail!("failed PDF");
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            Ok(index)
+        });
+
+        let mut completed = Vec::new();
+        let error = run_pdf_jobs(jobs, |index| completed.push(index))
+            .await
+            .unwrap_err();
+        completed.sort_unstable();
+
+        assert_eq!(error.to_string(), "failed PDF");
+        assert_eq!(completed, [1, 2, 3]);
+    }
 
     #[test]
     fn failed_archive_publication_restores_previous_export() {

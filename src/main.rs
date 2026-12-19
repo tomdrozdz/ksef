@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use chrono::Utc;
@@ -10,7 +12,7 @@ use ksef::{
 
 enum InvoiceAction<'a> {
     Show,
-    Pdf(Option<&'a PathBuf>),
+    Pdf(Option<&'a Path>),
 }
 
 async fn run_invoices(action: InvoiceAction<'_>) -> Result<()> {
@@ -21,27 +23,23 @@ async fn run_invoices(action: InvoiceAction<'_>) -> Result<()> {
     service.sync(from, to).await?;
     let invoices = service.search(from, to)?;
 
-    for invoice in &invoices {
-        let number = &invoice.ksef_number;
-
-        match &action {
-            InvoiceAction::Show => {
+    match action {
+        InvoiceAction::Show => {
+            for invoice in &invoices {
+                let number = &invoice.ksef_number;
                 let xml = service.xml(number).await?;
                 println!("Invoice {number}\n{xml}\n");
             }
-            InvoiceAction::Pdf(output) => {
-                let directory = match output {
-                    Some(directory) => (*directory).clone(),
-                    None => service.default_invoice_directory(invoice)?,
-                };
-
-                match service.save_pdf(number, &directory).await? {
+        }
+        InvoiceAction::Pdf(output) => {
+            service
+                .save_pdfs(&invoices, output, |number, result| match result {
                     SavedPdf::Created(path) => println!("Saved PDF: {}", path.display()),
                     SavedPdf::AlreadyExists(_) => {
                         println!("PDF already exists for invoice {number}");
                     }
-                }
-            }
+                })
+                .await?;
         }
     }
 
@@ -64,7 +62,7 @@ struct PdfCommand {
 
 impl PdfCommand {
     async fn run(&self) -> Result<()> {
-        run_invoices(InvoiceAction::Pdf(self.output.as_ref())).await
+        run_invoices(InvoiceAction::Pdf(self.output.as_deref())).await
     }
 }
 
@@ -120,6 +118,16 @@ async fn run_cli(command: Command) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    if std::env::args_os().len() > 1 {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+
+        // CLI commands and clap diagnostics can reuse a terminal without creating one.
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+
     match Cli::parse().command.unwrap_or(Command::Gui) {
         Command::Gui => ksef::gui::run().map_err(|error| anyhow::anyhow!(error.to_string())),
         command => run_cli(command),

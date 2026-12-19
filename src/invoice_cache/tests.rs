@@ -457,7 +457,7 @@ async fn monthly_export_includes_late_invoices_from_a_partial_refresh() {
     publish(Range { from, to }, Index::default());
     assert_eq!(
         service
-            .export_month(2026, 1, &dir, false)
+            .export_month(2026, 1, &dir, false, |_, _| {})
             .await
             .unwrap()
             .sales_count,
@@ -487,7 +487,10 @@ async fn monthly_export_includes_late_invoices_from_a_partial_refresh() {
     );
 
     assert_eq!(service.search_subject(from, to, true).unwrap().len(), 1);
-    let export = service.export_month(2026, 1, &dir, false).await.unwrap();
+    let export = service
+        .export_month(2026, 1, &dir, false, |_, _| {})
+        .await
+        .unwrap();
     assert_eq!(export.sales_count, 1);
     let archive = zip::ZipArchive::new(std::fs::File::open(&export.archives[0]).unwrap()).unwrap();
     assert_eq!(archive.len(), 1);

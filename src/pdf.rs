@@ -76,9 +76,11 @@ fn generator_lock() -> &'static tokio::sync::RwLock<()> {
     LOCK.get_or_init(|| tokio::sync::RwLock::new(()))
 }
 
+pub(crate) const MAX_CONCURRENT_PDFS: usize = 4;
+
 fn generation_limit() -> &'static tokio::sync::Semaphore {
     static LIMIT: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
-    LIMIT.get_or_init(|| tokio::sync::Semaphore::new(3))
+    LIMIT.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_PDFS))
 }
 
 fn generator_ready(generator: &Path) -> bool {
@@ -277,17 +279,31 @@ pub fn save_invoice(app: &Path, xml: &str, ksef_number: &str, directory: &Path) 
     publish_pdf(directory, ksef_number, &output.stdout)
 }
 
-pub async fn generate(app: &Path, xml: &str, number: &str, directory: &Path) -> Result<PathBuf> {
-    let _permit = generation_limit().acquire().await?;
-    let _guard = generator_lock().read().await;
+pub async fn generate(
+    app: &Path,
+    xml: Option<String>,
+    number: &str,
+    directory: &Path,
+) -> Result<PathBuf> {
+    crate::validate_invoice_number(number)?;
+    let permit = generation_limit().acquire().await?;
+    let guard = generator_lock().read().await;
     let app = app.to_path_buf();
-    let xml = xml.to_string();
     let number = number.to_string();
     let directory = directory.to_path_buf();
 
-    tokio::task::spawn_blocking(move || save_invoice(&app, &xml, &number, &directory))
-        .await
-        .context("PDF generator task failed")?
+    tokio::task::spawn_blocking(move || {
+        // A cancelled caller cannot stop a running blocking task.
+        let _locks = (permit, guard);
+        let xml = match xml {
+            Some(xml) => xml,
+            None => fs::read_to_string(directory.join(format!("{number}.xml")))?,
+        };
+
+        save_invoice(&app, &xml, &number, &directory)
+    })
+    .await
+    .context("PDF generator task failed")?
 }
 
 #[cfg(test)]

@@ -1749,7 +1749,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "ksef"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1757,6 +1757,7 @@ dependencies = [
  "clap",
  "dirs",
  "env_logger",
+ "futures-util",
  "iced",
  "keyring",
  "log",
@@ -1768,6 +1769,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+ "windows-sys 0.61.2",
  "xmloxide",
  "zip",
 ]

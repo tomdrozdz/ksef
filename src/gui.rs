@@ -179,6 +179,7 @@ enum Message {
     OpenExport,
     Refreshed(TaskResult<()>),
     InvoicesLoaded(u64, LoadReason, TaskResult<Vec<InvoiceMetadata>>),
+    ExportProgress(String),
     Exported(TaskResult<String>),
     Done(TaskResult<String>),
     BusyDelayElapsed(u64),
@@ -280,13 +281,18 @@ pub fn run() -> iced::Result {
 
     // This runs before Iced starts its runtime or creates any threads.
     unsafe {
-        std::env::set_var(
-            "ICED_BACKEND",
-            match config.renderer {
-                Renderer::Software => "tiny-skia",
-                Renderer::Gpu => "wgpu",
-            },
-        );
+        match config.renderer {
+            Renderer::Software => std::env::set_var("ICED_BACKEND", "tiny-skia"),
+            Renderer::Gpu => {
+                // Avoid LLVM shader compilation failures on older Windows drivers.
+                #[cfg(windows)]
+                if std::env::var_os("WGPU_BACKEND").is_none() {
+                    std::env::set_var("WGPU_BACKEND", "gl");
+                }
+
+                std::env::set_var("ICED_BACKEND", "wgpu,tiny-skia");
+            }
+        }
     }
 
     let window = WindowState::load().settings();

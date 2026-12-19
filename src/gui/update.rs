@@ -1,5 +1,5 @@
 use chrono::Utc;
-use iced::Task;
+use iced::{Task, futures::SinkExt};
 use std::sync::Arc;
 
 use super::{App, Field, LoadReason, LoadedDetails, Message, PdfJob, Screen};
@@ -58,6 +58,43 @@ impl App {
     fn reload_invoices(&mut self, reason: LoadReason) -> Task<Message> {
         self.invoices_generation = self.invoices_generation.wrapping_add(1);
         Task::perform(self.load_invoices(reason), std::convert::identity)
+    }
+
+    fn export_task(&self, year: i32, month: u32) -> Task<Message> {
+        let Some(directory) = dirs::download_dir() else {
+            return Task::done(Message::Exported(Err(
+                "Nie znaleziono katalogu Pobrane".into()
+            )));
+        };
+        let service = match self.invoice_service() {
+            Ok(service) => service,
+            Err(error) => return Task::done(Message::Exported(Err(format!("{error:#}")))),
+        };
+        let force_refresh = self.force_export_refresh;
+
+        let messages = iced::stream::channel(100, async move |mut output| {
+            let progress = |done, total| {
+                let status = format!("Przygotowywanie PDF: {done}/{total}");
+                let _ = output.try_send(Message::ExportProgress(status));
+            };
+
+            let result = service
+                .export_month(year, month, &directory, force_refresh, progress)
+                .await
+                .map(|export| {
+                    format!(
+                        "Sprzedażowe: {}, zakupowe: {}. Archiwa zapisano w {}.",
+                        export.sales_count,
+                        export.purchase_count,
+                        directory.display()
+                    )
+                })
+                .map_err(|error| format!("{error:#}"));
+
+            let _ = output.send(Message::Exported(result)).await;
+        });
+
+        Task::run(messages, std::convert::identity)
     }
 
     fn update_inner(&mut self, message: Message) -> Task<Message> {
@@ -242,34 +279,8 @@ impl App {
 
                 self.busy = true;
                 self.status = "Eksportowanie faktur…".into();
-                let service = self.invoice_service();
-                let force_refresh = self.force_export_refresh;
 
-                return Task::perform(
-                    async move {
-                        let result: anyhow::Result<String> = async {
-                            let directory = dirs::download_dir().ok_or_else(|| {
-                                anyhow::anyhow!("Nie znaleziono katalogu Pobrane")
-                            })?;
-
-                            let service = service?;
-                            let export = service
-                                .export_month(year, month, &directory, force_refresh)
-                                .await?;
-
-                            Ok(format!(
-                                "Sprzedażowe: {}, zakupowe: {}. Archiwa zapisano w {}.",
-                                export.sales_count,
-                                export.purchase_count,
-                                directory.display()
-                            ))
-                        }
-                        .await;
-
-                        result.map_err(|error| format!("{error:#}"))
-                    },
-                    Message::Exported,
-                );
+                return self.export_task(year, month);
             }
             Message::Change(field, value) => match field {
                 Field::Nip => self.draft.nip = value,
@@ -422,6 +433,13 @@ impl App {
                         return self.reload_invoices(LoadReason::Refresh);
                     }
                     Err(error) => self.status = format!("Błąd: {error}"),
+                }
+            }
+            Message::ExportProgress(status) => {
+                if self.busy_ui.visible {
+                    self.status = status;
+                } else {
+                    self.busy_ui.pending_status = Some(status);
                 }
             }
             Message::Exported(result) => {

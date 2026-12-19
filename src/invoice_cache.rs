@@ -75,6 +75,7 @@ impl Coverage {
     }
 }
 
+#[derive(Clone)]
 pub struct InvoiceCache {
     directory: PathBuf,
 }

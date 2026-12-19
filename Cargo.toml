@@ -1,6 +1,6 @@
 [package]
 name = "ksef"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 default-run = "ksef"
 
@@ -11,6 +11,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 dirs = "6.0"
 env_logger = "0.11"
+futures-util = "0.3"
 iced = { version = "0.14", default-features = false, features = ["tokio", "tiny-skia", "wgpu", "crisp", "web-colors", "thread-pool"] }
 log = "0.4"
 keyring = { version = "3", features = ["windows-native"] }
@@ -24,6 +25,9 @@ tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "time", "sy
 toml = "1.1"
 xmloxide = { version = "0.4", default-features = false }
 zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
