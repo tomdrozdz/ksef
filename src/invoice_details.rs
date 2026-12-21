@@ -1,25 +1,5 @@
 use anyhow::Result;
-
-fn payment_status(payment: Option<roxmltree::Node<'_, '_>>) -> &'static str {
-    let Some(payment) = payment else {
-        return "Brak informacji";
-    };
-
-    let field = |name| {
-        payment
-            .children()
-            .find(|node| node.has_tag_name(name))
-            .and_then(|node| node.text())
-            .map(str::trim)
-    };
-
-    match (field("Zaplacono"), field("ZnacznikZaplatyCzesciowej")) {
-        (Some("1"), _) => "Zapłacono",
-        (_, Some("1")) => "Zapłacono w części",
-        (_, Some("2")) => "Zapłacono całość w częściach",
-        _ => "Brak informacji",
-    }
-}
+use roxmltree::Node;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct BankAccount {
@@ -27,8 +7,41 @@ pub struct BankAccount {
     pub bank_name: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Settlement {
+    Unspecified,
+    Amount { label: String, value: String },
+    Inconsistent,
+}
+
+pub struct ProductLine {
+    pub name: String,
+    pub unit: String,
+    pub quantity: String,
+    pub unit_price: String,
+    pub value: String,
+    pub vat: String,
+    pub rate: String,
+}
+
+impl ProductLine {
+    pub fn cells(&self) -> [&str; 7] {
+        [
+            &self.name,
+            &self.unit,
+            &self.quantity,
+            &self.unit_price,
+            &self.value,
+            &self.vat,
+            &self.rate,
+        ]
+    }
+}
+
 pub struct InvoiceView {
     pub invoice_type: Option<String>,
+    pub corrected_numbers: Vec<String>,
+    pub correction_reason: Option<String>,
     pub sale_date: String,
 
     pub seller_name: String,
@@ -36,9 +49,11 @@ pub struct InvoiceView {
     pub buyer_name: String,
     pub buyer_nip: String,
 
-    pub lines: Vec<[String; 7]>,
+    pub lines: Vec<ProductLine>,
+    pub has_gross_prices: bool,
     pub vat: String,
     pub total: String,
+    pub settlement: Settlement,
 
     pub status: String,
     pub payment_method: String,
@@ -47,20 +62,27 @@ pub struct InvoiceView {
     pub accounts: Vec<BankAccount>,
 }
 
-fn child_text(node: roxmltree::Node<'_, '_>, name: &str) -> String {
+fn optional_text<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
     node.children()
         .find(|child| child.has_tag_name(name))
         .and_then(|child| child.text())
-        .map_or_else(|| "—".to_string(), |value| value.trim().to_string())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
 }
 
-fn payment_method(payment: Option<roxmltree::Node<'_, '_>>) -> (String, Option<String>) {
-    let Some(payment) = payment else {
-        return ("—".into(), None);
-    };
+fn child_text(node: Node<'_, '_>, name: &str) -> String {
+    optional_text(node, name).unwrap_or("—").to_string()
+}
 
-    let method = child_text(payment, "FormaPlatnosci");
-    let label = match method.as_str() {
+fn payment_method(fa: Node<'_, '_>, payment: Option<Node<'_, '_>>) -> (String, Option<String>) {
+    let code = payment.and_then(|p| optional_text(p, "FormaPlatnosci"));
+    let description = match code {
+        None | Some("—") => payment
+            .and_then(|p| optional_text(p, "OpisPlatnosci"))
+            .filter(|v| *v != "—"),
+        _ => None,
+    };
+    let label = match code.unwrap_or("—") {
         "1" => "Gotówka",
         "2" => "Karta",
         "3" => "Bon",
@@ -68,37 +90,29 @@ fn payment_method(payment: Option<roxmltree::Node<'_, '_>>) -> (String, Option<S
         "5" => "Kredyt",
         "6" => "Przelew",
         "7" => "Mobilna",
-        "—" => {
-            let description = child_text(payment, "OpisPlatnosci");
-
-            if !matches!(description.as_str(), "—" | "") {
-                return ("Płatność inna".into(), Some(description));
-            }
-            "—"
-        }
+        "—" if description.is_some() => "Płatność inna",
         other => other,
     };
 
-    (label.to_string(), None)
+    let split = fa
+        .children()
+        .any(|n| n.has_tag_name("Adnotacje") && optional_text(n, "P_18A") == Some("1"));
+    let method = match (split, label) {
+        (true, "—") => "MPP".into(),
+        (true, method) => format!("{method} (MPP)"),
+        (false, method) => method.to_owned(),
+    };
+
+    (method, description.map(str::to_owned))
 }
 
-fn bank_account(node: roxmltree::Node<'_, '_>) -> Option<BankAccount> {
+fn bank_account(node: Node<'_, '_>) -> Option<BankAccount> {
     let number = node.text()?.trim();
     if number.is_empty() {
         return None;
     }
 
-    let bank_name = node
-        .parent()
-        .and_then(|parent| {
-            parent
-                .children()
-                .find(|child| child.has_tag_name("NazwaBanku"))
-        })
-        .and_then(|name| name.text())
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string);
+    let bank_name = optional_text(node.parent()?, "NazwaBanku").map(str::to_owned);
 
     Some(BankAccount {
         number: number.to_string(),
@@ -116,39 +130,309 @@ fn vat_rate_label(code: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Precision {
+    Exact,
+    Display,
+}
+
+// Round for display only. Calculations and comparisons require exact cents.
+fn parse_cents(value: &str, precision: Precision) -> Option<i128> {
+    let value = value.trim();
+    let unsigned = value.strip_prefix(['-', '+']).unwrap_or(value);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+
+    if !whole
+        .bytes()
+        .chain(fraction.bytes())
+        .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let mut digits = fraction.bytes().map(|b| i128::from(b - b'0'));
+    let tenths = digits.next().unwrap_or(0);
+    let hundredths = digits.next().unwrap_or(0);
+    let rounding = match precision {
+        Precision::Exact => {
+            if digits.any(|d| d != 0) {
+                return None;
+            }
+            0
+        }
+        Precision::Display => i128::from(digits.next().unwrap_or(0) >= 5),
+    };
+
+    let amount = whole
+        .parse::<i128>()
+        .ok()?
+        .checked_mul(100)?
+        .checked_add(tenths * 10 + hundredths + rounding)?;
+
+    Some(if value.starts_with('-') {
+        -amount
+    } else {
+        amount
+    })
+}
+
+fn cents(value: &str) -> Option<i128> {
+    parse_cents(value, Precision::Exact)
+}
+
+fn format_amount(total: i128) -> String {
+    format!(
+        "{}{}.{:02}",
+        if total < 0 { "-" } else { "" },
+        total.unsigned_abs() / 100,
+        total.unsigned_abs() % 100
+    )
+}
+
+fn display_amount(value: &str) -> String {
+    parse_cents(value, Precision::Display).map_or_else(|| "—".into(), format_amount)
+}
+
+fn amount_field(node: Node<'_, '_>, name: &str) -> String {
+    optional_text(node, name).map_or_else(|| "—".into(), display_amount)
+}
+
 fn sum_amounts(values: &[&str]) -> Option<String> {
     if values.is_empty() {
         return None;
     }
 
-    let mut total = 0i128;
+    values
+        .iter()
+        .try_fold(0i128, |sum, value| sum.checked_add(cents(value)?))
+        .map(format_amount)
+}
 
-    for value in values {
-        let value = value.trim();
-        let negative = value.starts_with('-');
-        let unsigned = value.strip_prefix('-').unwrap_or(value);
-        let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+fn installment_total(payment: Node<'_, '_>) -> Option<String> {
+    // Missing amounts must not result in a misleading partial sum.
+    let amounts: Option<Vec<_>> = payment
+        .children()
+        .filter(|node| node.has_tag_name("ZaplataCzesciowa"))
+        .map(|node| optional_text(node, "KwotaZaplatyCzesciowej"))
+        .collect();
 
-        if fraction.len() > 2 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
+    sum_amounts(&amounts?)
+}
 
-        let fraction = format!("{fraction:0<2}").parse::<i128>().ok()?;
-        let amount = whole
-            .parse::<i128>()
-            .ok()?
-            .checked_mul(100)?
-            .checked_add(fraction)?;
+fn payment_status(payment: Option<Node<'_, '_>>, currency: Option<&str>) -> String {
+    let Some(payment) = payment else {
+        return "Brak informacji".into();
+    };
 
-        total = total.checked_add(if negative { -amount } else { amount })?;
+    if optional_text(payment, "Zaplacono") == Some("1") {
+        return match optional_text(payment, "DataZaplaty") {
+            Some(date) => format!("Zapłacono ({date})"),
+            None => "Zapłacono".into(),
+        };
     }
 
-    Some(format!(
-        "{}{}.{:02}",
-        if total < 0 { "-" } else { "" },
-        total.unsigned_abs() / 100,
-        total.unsigned_abs() % 100
-    ))
+    let status = match optional_text(payment, "ZnacznikZaplatyCzesciowej") {
+        Some("1") => "Zapłacono w części",
+        Some("2") => "Zapłacono całość w częściach",
+        _ => return "Brak informacji".into(),
+    };
+
+    match (installment_total(payment), currency) {
+        (Some(total), Some(code)) => format!("{status} ({total} {code})"),
+        (Some(total), None) => format!("{status} ({total})"),
+        (None, _) => status.into(),
+    }
+}
+
+fn adjustment(node: Node<'_, '_>, entry: &str, subtotal: &str) -> Option<i128> {
+    let mut entries = node.children().filter(|n| n.has_tag_name(entry)).peekable();
+    let reported = optional_text(node, subtotal);
+
+    if entries.peek().is_none() {
+        return cents(reported.unwrap_or("0"));
+    }
+
+    let sum = entries.try_fold(0i128, |sum, item| {
+        sum.checked_add(cents(optional_text(item, "Kwota")?)?)
+    })?;
+
+    if let Some(value) = reported
+        && cents(value)? != sum
+    {
+        return None;
+    }
+
+    Some(sum)
+}
+
+// P_15 already includes advances and corrections. Do not subtract payment history again.
+fn settlement_balance(fa: Node<'_, '_>, node: Node<'_, '_>) -> Option<i128> {
+    let gross = cents(optional_text(fa, "P_15")?)?;
+    let charges = adjustment(node, "Obciazenia", "SumaObciazen")?;
+    let deductions = adjustment(node, "Odliczenia", "SumaOdliczen")?;
+
+    gross.checked_add(charges)?.checked_sub(deductions)
+}
+
+fn settlement(fa: Node<'_, '_>) -> Settlement {
+    let Some(node) = fa.children().find(|n| n.has_tag_name("Rozliczenie")) else {
+        return Settlement::Unspecified;
+    };
+
+    if !node.children().any(|n| n.is_element()) {
+        return Settlement::Unspecified;
+    }
+
+    let Some(balance) = settlement_balance(fa, node) else {
+        return Settlement::Inconsistent;
+    };
+
+    let due = optional_text(node, "DoZaplaty");
+    let refund = optional_text(node, "DoRozliczenia");
+    let (label, amount) = match (due, refund) {
+        (Some(due), None) if balance >= 0 && cents(due) == Some(balance) => ("Do zapłaty", balance),
+        // A refund may be recorded as the signed balance or its positive magnitude.
+        (None, Some(credit))
+            if balance <= 0
+                && cents(credit).map(i128::unsigned_abs) == Some(balance.unsigned_abs()) =>
+        {
+            ("Do rozliczenia / zwrotu", -balance)
+        }
+        (None, None) => ("Po obciążeniach i odliczeniach", balance),
+        _ => return Settlement::Inconsistent,
+    };
+
+    let label = match optional_text(fa, "KodWaluty") {
+        Some(currency) if currency != "PLN" => format!("{label} ({currency})"),
+        _ => label.to_owned(),
+    };
+
+    Settlement::Amount {
+        label,
+        value: format_amount(amount),
+    }
+}
+
+fn price_cell(show_basis: bool, net: Option<&str>, gross: Option<&str>) -> String {
+    match (net.map(display_amount), gross.map(display_amount)) {
+        (Some(n), Some(g)) => format!("{n} netto\n{g} brutto"),
+        (None, Some(g)) => format!("{g} brutto"),
+        (Some(n), None) if show_basis => format!("{n} netto"),
+        (Some(n), None) => n,
+        _ => "—".into(),
+    }
+}
+
+// Only mark a replacement when its numbered original is present in the same section.
+fn numbered_lines<'a, 'input: 'a>(
+    parent: Node<'a, 'input>,
+    row: &'static str,
+    number: &'static str,
+    marker: &'static str,
+    product: &'static str,
+) -> impl Iterator<Item = (Node<'a, 'input>, String)> {
+    let items = parent.children().filter(move |n| n.has_tag_name(row));
+    let originals: std::collections::HashSet<_> = items
+        .clone()
+        .filter(|n| optional_text(*n, marker) == Some("1"))
+        .filter_map(|n| optional_text(n, number))
+        .collect();
+
+    items.map(move |line| {
+        let name = child_text(line, product);
+        let description = if optional_text(line, marker) == Some("1") {
+            format!("Przed korektą: {name}")
+        } else if optional_text(line, number).is_some_and(|id| originals.contains(id)) {
+            format!("Po korekcie: {name}")
+        } else {
+            name
+        };
+
+        (line, description)
+    })
+}
+
+fn product_lines(fa: Node<'_, '_>) -> (Vec<ProductLine>, bool) {
+    let has_gross = fa
+        .children()
+        .filter(|n| n.has_tag_name("FaWiersz"))
+        .any(|n| optional_text(n, "P_9B").is_some() || optional_text(n, "P_11A").is_some());
+    let mut lines = Vec::new();
+
+    for (line, name) in numbered_lines(fa, "FaWiersz", "NrWierszaFa", "StanPrzed", "P_7") {
+        lines.push(ProductLine {
+            name,
+            unit: child_text(line, "P_8A"),
+            quantity: child_text(line, "P_8B"),
+            unit_price: price_cell(
+                has_gross,
+                optional_text(line, "P_9A"),
+                optional_text(line, "P_9B"),
+            ),
+            value: price_cell(
+                has_gross,
+                optional_text(line, "P_11"),
+                optional_text(line, "P_11A"),
+            ),
+            vat: amount_field(line, "P_11Vat"),
+            rate: vat_rate_label(&child_text(line, "P_12")),
+        });
+    }
+
+    for order in fa.children().filter(|n| n.has_tag_name("Zamowienie")) {
+        for (line, name) in numbered_lines(
+            order,
+            "ZamowienieWiersz",
+            "NrWierszaZam",
+            "StanPrzedZ",
+            "P_7Z",
+        ) {
+            lines.push(ProductLine {
+                name,
+                unit: child_text(line, "P_8AZ"),
+                quantity: child_text(line, "P_8BZ"),
+                unit_price: price_cell(has_gross, optional_text(line, "P_9AZ"), None),
+                value: price_cell(has_gross, optional_text(line, "P_11NettoZ"), None),
+                vat: amount_field(line, "P_11VatZ"),
+                rate: vat_rate_label(&child_text(line, "P_12Z")),
+            });
+        }
+    }
+
+    (lines, has_gross)
+}
+
+fn invoice_type(fa: Node<'_, '_>) -> Option<String> {
+    let collective = fa.children().any(|n| n.has_tag_name("OkresFaKorygowanej"));
+
+    match optional_text(fa, "RodzajFaktury")? {
+        "VAT" => Some("Faktura podstawowa"),
+        "ZAL" => Some("Faktura zaliczkowa"),
+        "ROZ" => Some("Faktura rozliczeniowa"),
+        "KOR_ROZ" => Some("Faktura korygująca rozliczeniową"),
+        "KOR_ZAL" => Some("Faktura korygująca zaliczkową"),
+        "KOR" if collective => Some("Faktura korygująca zbiorcza (rabat)"),
+        "KOR" => Some("Faktura korygująca"),
+        "UPR" => Some("Faktura uproszczona"),
+        _ => None,
+    }
+    .map(str::to_string)
+}
+
+fn vat_total(fa: Node<'_, '_>) -> String {
+    let vat_values: Vec<_> = fa
+        .children()
+        .filter(|n| {
+            n.is_element()
+                && matches!(
+                    n.tag_name().name(),
+                    "P_14_1" | "P_14_2" | "P_14_3" | "P_14_4" | "P_14_5"
+                )
+        })
+        .filter_map(|n| n.text())
+        .collect();
+
+    sum_amounts(&vat_values).unwrap_or_else(|| "—".into())
 }
 
 pub fn invoice_view(xml: &str) -> Result<InvoiceView> {
@@ -159,8 +443,14 @@ pub fn invoice_view(xml: &str) -> Result<InvoiceView> {
         .ok_or_else(|| anyhow::anyhow!("Brak danych faktury"))?;
 
     let payment = fa.children().find(|node| node.has_tag_name("Platnosc"));
-    let (payment_method, payment_description) = payment_method(payment);
-    let status = payment_status(payment).to_string();
+    let (payment_method, payment_description) = payment_method(fa, payment);
+
+    let corrected_numbers = fa
+        .children()
+        .filter(|node| node.has_tag_name("DaneFaKorygowanej"))
+        .filter_map(|node| optional_text(node, "NrFaKorygowanej"))
+        .map(str::to_owned)
+        .collect();
 
     let due_dates = payment
         .map(|p| {
@@ -184,58 +474,7 @@ pub fn invoice_view(xml: &str) -> Result<InvoiceView> {
         .filter_map(bank_account)
         .collect();
 
-    let mut lines: Vec<[String; 7]> = fa
-        .children()
-        .filter(|n| n.has_tag_name("FaWiersz"))
-        .map(|n| {
-            [
-                child_text(n, "P_7"),
-                child_text(n, "P_8A"),
-                child_text(n, "P_8B"),
-                child_text(n, "P_9A"),
-                child_text(n, "P_11"),
-                child_text(n, "P_11Vat"),
-                vat_rate_label(&child_text(n, "P_12")),
-            ]
-        })
-        .collect();
-
-    for order in fa.children().filter(|n| n.has_tag_name("Zamowienie")) {
-        for line in order
-            .children()
-            .filter(|n| n.has_tag_name("ZamowienieWiersz"))
-        {
-            let label = if child_text(line, "StanPrzedZ") == "1" {
-                "Zamówienie — przed korektą"
-            } else {
-                "Zamówienie"
-            };
-
-            lines.push([
-                format!("{label}: {}", child_text(line, "P_7Z")),
-                child_text(line, "P_8AZ"),
-                child_text(line, "P_8BZ"),
-                child_text(line, "P_9AZ"),
-                child_text(line, "P_11NettoZ"),
-                child_text(line, "P_11VatZ"),
-                vat_rate_label(&child_text(line, "P_12Z")),
-            ]);
-        }
-    }
-
-    let vat_values: Vec<_> = fa
-        .children()
-        .filter(|n| {
-            n.is_element()
-                && matches!(
-                    n.tag_name().name(),
-                    "P_14_1" | "P_14_2" | "P_14_3" | "P_14_4" | "P_14_5"
-                )
-        })
-        .filter_map(|n| n.text())
-        .collect();
-
-    let vat = sum_amounts(&vat_values).unwrap_or_else(|| "—".into());
+    let (lines, has_gross_prices) = product_lines(fa);
 
     let party = |name| {
         doc.root_element()
@@ -247,27 +486,10 @@ pub fn invoice_view(xml: &str) -> Result<InvoiceView> {
     let seller = party("Podmiot1");
     let buyer = party("Podmiot2");
 
-    let invoice_type = match child_text(fa, "RodzajFaktury").as_str() {
-        "VAT" => Some("Faktura podstawowa"),
-        "ZAL" => Some("Faktura zaliczkowa"),
-        "ROZ" => Some("Faktura rozliczeniowa"),
-        "KOR_ROZ" => Some("Faktura korygująca rozliczeniową"),
-        "KOR_ZAL" => Some("Faktura korygująca zaliczkową"),
-        "KOR"
-            if fa
-                .children()
-                .any(|node| node.has_tag_name("OkresFaKorygowanej")) =>
-        {
-            Some("Faktura korygująca zbiorcza (rabat)")
-        }
-        "KOR" => Some("Faktura korygująca"),
-        "UPR" => Some("Faktura uproszczona"),
-        _ => None,
-    }
-    .map(str::to_string);
-
     Ok(InvoiceView {
-        invoice_type,
+        invoice_type: invoice_type(fa),
+        corrected_numbers,
+        correction_reason: optional_text(fa, "PrzyczynaKorekty").map(str::to_owned),
         sale_date: child_text(fa, "P_6"),
 
         seller_name: seller.map_or_else(|| "—".into(), |n| child_text(n, "Nazwa")),
@@ -276,10 +498,12 @@ pub fn invoice_view(xml: &str) -> Result<InvoiceView> {
         buyer_nip: buyer.map_or_else(|| "—".into(), |n| child_text(n, "NIP")),
 
         lines,
-        vat,
-        total: child_text(fa, "P_15"),
+        has_gross_prices,
+        vat: vat_total(fa),
+        total: amount_field(fa, "P_15"),
+        settlement: settlement(fa),
 
-        status,
+        status: payment_status(payment, optional_text(fa, "KodWaluty")),
         payment_method,
         payment_description,
         due_dates,
@@ -292,21 +516,161 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sums_only_complete_installment_amounts() {
+        let status = |marker, amount: &str| {
+            invoice_view(&format!("<Faktura><Fa>
+            <KodWaluty>PLN</KodWaluty><Platnosc>
+            <ZnacznikZaplatyCzesciowej>{marker}</ZnacznikZaplatyCzesciowej>
+            <ZaplataCzesciowa><KwotaZaplatyCzesciowej>100.10</KwotaZaplatyCzesciowej></ZaplataCzesciowa>
+            <ZaplataCzesciowa><KwotaZaplatyCzesciowej>{amount}</KwotaZaplatyCzesciowej></ZaplataCzesciowa>
+            </Platnosc></Fa></Faktura>")).unwrap().status
+        };
+
+        assert_eq!(status(1, "20.20"), "Zapłacono w części (120.30 PLN)");
+        assert_eq!(
+            status(2, "20.20"),
+            "Zapłacono całość w częściach (120.30 PLN)"
+        );
+        assert_eq!(status(1, ""), "Zapłacono w części");
+        assert_eq!(status(1, "bad"), "Zapłacono w części");
+    }
+
+    #[test]
+    fn rounds_prices_for_display_only() {
+        assert_eq!(display_amount("1.005"), "1.01");
+        assert_eq!(display_amount("-9.99999999"), "-10.00");
+        assert_eq!(display_amount("-0.004"), "0.00");
+        assert_eq!(display_amount("9007199254740993.1"), "9007199254740993.10");
+        assert_eq!(cents("1.005"), None);
+
+        let view = invoice_view("<Faktura><Fa><P_15>3.01</P_15>
+            <FaWiersz><P_8B>3</P_8B><P_9A>0.835</P_9A><P_11>2.51</P_11><P_11Vat>0.5</P_11Vat></FaWiersz>
+            <Zamowienie><ZamowienieWiersz><P_9AZ>2</P_9AZ><P_11NettoZ>4</P_11NettoZ><P_11VatZ>0</P_11VatZ></ZamowienieWiersz></Zamowienie>
+            </Fa></Faktura>").unwrap();
+
+        assert_eq!(view.total, "3.01");
+        assert_eq!(view.lines[0].cells()[2..6], ["3", "0.84", "2.51", "0.50"]);
+        assert_eq!(view.lines[1].cells()[3..6], ["2.00", "4.00", "0.00"]);
+    }
+
+    #[test]
+    fn gross_lines_do_not_replace_the_correction_amount() {
+        let view = invoice_view("<Faktura><Fa><P_15>-754.00</P_15><P_15ZK>35099.98</P_15ZK>
+            <FaWiersz><NrWierszaFa>1</NrWierszaFa><P_7>A</P_7><P_9B>1.23456789</P_9B><P_11A>123</P_11A><StanPrzed>1</StanPrzed></FaWiersz>
+            <FaWiersz><NrWierszaFa>1</NrWierszaFa><P_7>B</P_7><P_11>-100</P_11><P_11A>-123</P_11A></FaWiersz>
+            </Fa></Faktura>").unwrap();
+
+        assert_eq!(view.total, "-754.00");
+        assert_eq!(view.settlement, Settlement::Unspecified);
+        assert!(view.has_gross_prices);
+        assert_eq!(view.lines[0].name, "Przed korektą: A");
+        assert_eq!(view.lines[0].unit_price, "1.23 brutto");
+        assert_eq!(view.lines[0].value, "123.00 brutto");
+        assert_eq!(view.lines[1].name, "Po korekcie: B");
+        assert_eq!(view.lines[1].value, "-100.00 netto\n-123.00 brutto");
+    }
+
+    #[test]
+    fn ministry_overpayment_example_shows_a_positive_refund() {
+        let view = invoice_view(
+            "<Faktura><Fa><P_15>246</P_15><Rozliczenie>
+            <Obciazenia><Kwota>17</Kwota></Obciazenia><SumaObciazen>17</SumaObciazen>
+            <Odliczenia><Kwota>300</Kwota></Odliczenia><SumaOdliczen>300</SumaOdliczen>
+            <DoRozliczenia>37</DoRozliczenia></Rozliczenie></Fa></Faktura>",
+        )
+        .unwrap();
+
+        assert_eq!(
+            view.settlement,
+            Settlement::Amount {
+                label: "Do rozliczenia / zwrotu".into(),
+                value: "37.00".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn shows_settlements_that_repeat_gross() {
+        for fields in [
+            "<DoZaplaty>100.1</DoZaplaty>",
+            "<SumaObciazen>5</SumaObciazen><SumaOdliczen>5</SumaOdliczen>",
+        ] {
+            let xml = format!(
+                "<Faktura><Fa><P_15>100.10</P_15><Rozliczenie>{fields}</Rozliczenie></Fa></Faktura>"
+            );
+            assert!(matches!(invoice_view(&xml).unwrap().settlement,
+                Settlement::Amount { value, .. } if value == "100.10"));
+        }
+    }
+
+    #[test]
+    fn checks_settlement_without_double_counting_subtotals_or_payments() {
+        let result = |fields: &str| {
+            invoice_view(&format!("<Faktura><Fa><KodWaluty>PLN</KodWaluty>
+            <P_15>100.10</P_15><Rozliczenie>{fields}</Rozliczenie>
+            <Platnosc><ZaplataCzesciowa><KwotaZaplatyCzesciowej>25</KwotaZaplatyCzesciowej></ZaplataCzesciowa></Platnosc>
+            </Fa></Faktura>")).unwrap().settlement
+        };
+
+        let entries =
+            "<Obciazenia><Kwota>0.20</Kwota></Obciazenia><SumaObciazen>0.20</SumaObciazen>
+            <Odliczenia><Kwota>20</Kwota></Odliczenia><Odliczenia><Kwota>5</Kwota></Odliczenia>";
+        assert_eq!(
+            result(entries),
+            Settlement::Amount {
+                label: "Po obciążeniach i odliczeniach".into(),
+                value: "75.30".into()
+            }
+        );
+        assert_eq!(
+            result(&format!("{entries}<DoZaplaty>75.30</DoZaplaty>")),
+            Settlement::Amount {
+                label: "Do zapłaty".into(),
+                value: "75.30".into()
+            }
+        );
+        assert_eq!(
+            result("<SumaOdliczen>110</SumaOdliczen><DoRozliczenia>9.90</DoRozliczenia>"),
+            Settlement::Amount {
+                label: "Do rozliczenia / zwrotu".into(),
+                value: "9.90".into()
+            }
+        );
+        assert_eq!(
+            result("<SumaOdliczen>110</SumaOdliczen><DoRozliczenia>-9.90</DoRozliczenia>"),
+            result("<SumaOdliczen>110</SumaOdliczen><DoRozliczenia>9.90</DoRozliczenia>")
+        );
+
+        for invalid in [
+            "<DoZaplaty>100.11</DoZaplaty>",
+            "<SumaOdliczen>110</SumaOdliczen><DoRozliczenia>-9.91</DoRozliczenia>",
+            "<DoRozliczenia>100.10</DoRozliczenia>",
+            "<SumaOdliczen>110</SumaOdliczen><DoZaplaty>-9.90</DoZaplaty>",
+            "<Obciazenia><Kwota>2</Kwota></Obciazenia><SumaObciazen>3</SumaObciazen>",
+            "<Odliczenia/>",
+            "<SumaObciazen>0.001</SumaObciazen>",
+        ] {
+            assert_eq!(result(invalid), Settlement::Inconsistent);
+        }
+    }
+
+    #[test]
     fn displays_order_lines_and_marks_values_before_correction() {
         let xml = r#"<Faktura xmlns="urn:test"><Fa><Zamowienie>
-            <ZamowienieWiersz><P_7Z>Przykładowy produkt</P_7Z><P_8AZ>szt.</P_8AZ>
+            <ZamowienieWiersz><NrWierszaZam>1</NrWierszaZam><P_7Z>Przykładowy produkt</P_7Z><P_8AZ>szt.</P_8AZ>
                 <P_8BZ>10</P_8BZ><P_9AZ>5.00</P_9AZ>
                 <P_11NettoZ>50.00</P_11NettoZ><P_11VatZ>11.50</P_11VatZ>
                 <P_12Z>23</P_12Z><StanPrzedZ>1</StanPrzedZ></ZamowienieWiersz>
-            <ZamowienieWiersz><P_7Z>Przykładowy produkt</P_7Z><P_8BZ>8</P_8BZ>
+            <ZamowienieWiersz><NrWierszaZam>1</NrWierszaZam><P_7Z>Przykładowy produkt</P_7Z><P_8BZ>8</P_8BZ>
                 </ZamowienieWiersz>
+            <ZamowienieWiersz><NrWierszaZam>2</NrWierszaZam><P_7Z>Inny produkt</P_7Z></ZamowienieWiersz>
         </Zamowienie></Fa></Faktura>"#;
         let lines = invoice_view(xml).unwrap().lines;
 
         assert_eq!(
-            lines[0],
+            lines[0].cells(),
             [
-                "Zamówienie — przed korektą: Przykładowy produkt",
+                "Przed korektą: Przykładowy produkt",
                 "szt.",
                 "10",
                 "5.00",
@@ -315,8 +679,37 @@ mod tests {
                 "23%"
             ]
         );
-        assert_eq!(lines[1][0], "Zamówienie: Przykładowy produkt");
-        assert_eq!(lines[1][2], "8");
+        assert_eq!(lines[1].name, "Po korekcie: Przykładowy produkt");
+        assert_eq!(lines[2].name, "Inny produkt");
+        assert_eq!(lines[1].quantity, "8");
+    }
+
+    #[test]
+    fn displays_payment_and_correction_details() {
+        let view = invoice_view(
+            "<Faktura><Fa>
+            <Adnotacje><P_18A>1</P_18A></Adnotacje>
+            <RodzajFaktury>KOR</RodzajFaktury>
+            <PrzyczynaKorekty>Zwrot</PrzyczynaKorekty>
+            <DaneFaKorygowanej><NrFaKorygowanej>A</NrFaKorygowanej></DaneFaKorygowanej>
+            <DaneFaKorygowanej><NrFaKorygowanej>B</NrFaKorygowanej></DaneFaKorygowanej>
+            <Platnosc><Zaplacono>1</Zaplacono><DataZaplaty>2026-12-18</DataZaplaty>
+            <FormaPlatnosci>6</FormaPlatnosci></Platnosc>
+        </Fa></Faktura>",
+        )
+        .unwrap();
+
+        assert_eq!(view.status, "Zapłacono (2026-12-18)");
+        assert_eq!(view.payment_method, "Przelew (MPP)");
+        assert_eq!(view.corrected_numbers, ["A", "B"]);
+        assert_eq!(view.correction_reason.as_deref(), Some("Zwrot"));
+
+        let plain =
+            invoice_view("<Faktura><Fa><Adnotacje><P_18A>2</P_18A></Adnotacje></Fa></Faktura>")
+                .unwrap();
+        assert_eq!(plain.payment_method, "—");
+        assert!(plain.corrected_numbers.is_empty());
+        assert!(plain.correction_reason.is_none());
     }
 
     #[test]

@@ -183,7 +183,7 @@ fn detail_results_for_a_previously_expanded_invoice_are_ignored() {
         }),
     ));
 
-    assert!(matches!(&app.details, Some(Ok(view)) if view.total == "123"));
+    assert!(matches!(&app.details, Some(Ok(view)) if view.total == "123.00"));
     assert!(!app.busy);
 }
 

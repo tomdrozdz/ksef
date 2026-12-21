@@ -2,7 +2,7 @@ use iced::widget::{button, column, container, responsive, row, rule, space, text
 use iced::{Color, Element, Length};
 
 use super::{Message, view::label_font};
-use crate::invoice_details::InvoiceView;
+use crate::invoice_details::{InvoiceView, Settlement};
 use crate::invoices::InvoiceMetadata;
 
 fn detail_item<'a>(label: &'static str, value: String, width: u16) -> Element<'a, Message> {
@@ -15,60 +15,65 @@ fn detail_item<'a>(label: &'static str, value: String, width: u16) -> Element<'a
     .into()
 }
 
-fn copy_field<'a>(label: &'static str, value: String, portion: u16) -> Element<'a, Message> {
-    responsive(move |size| {
-        let width = (value.chars().count() as f32 * 10.0 + 24.0)
-            .clamp(80.0, 480.0)
-            .min((size.width - 73.0).max(0.0));
+fn copy_control<'a>(label: &str, value: &str, available: f32) -> Element<'a, Message> {
+    const BUTTON: f32 = 65.0;
+    const GAP: f32 = 8.0;
+    let width = (value.chars().count() as f32 * 10.0 + 24.0)
+        .clamp(80.0, 480.0)
+        .min((available - BUTTON - GAP).max(0.0));
 
-        column![
-            text(label).size(16).font(label_font()),
-            row![
-                text_input("", &value)
-                    .on_input(|_| Message::Ignore)
-                    .width(width),
-                button("Kopiuj")
-                    .width(65)
-                    .on_press(Message::Copy(value.clone()))
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center)
+    column![
+        text(label.to_owned()).size(16).font(label_font()),
+        row![
+            text_input("", value)
+                .on_input(|_| Message::Ignore)
+                .width(width),
+            button("Kopiuj")
+                .width(BUTTON)
+                .on_press(Message::Copy(value.to_owned()))
         ]
-        .spacing(5)
-        .into()
-    })
-    .height(Length::Shrink)
-    .width(Length::FillPortion(portion))
+        .spacing(GAP)
+        .align_y(iced::Alignment::Center)
+    ]
+    .spacing(5)
     .into()
+}
+
+fn copy_field<'a>(label: impl Into<String>, value: String, portion: u16) -> Element<'a, Message> {
+    let label = label.into();
+
+    responsive(move |size| copy_control(&label, &value, size.width))
+        .height(Length::Shrink)
+        .width(Length::FillPortion(portion))
+        .into()
 }
 
 pub(super) fn display_account(number: &str) -> &str {
     number.strip_prefix("PL").unwrap_or(number)
 }
 
-fn account_row<'a>(value: String, bank: String) -> Element<'a, Message> {
+fn settlement_field<'a>(settlement: &Settlement) -> Element<'a, Message> {
+    match settlement {
+        Settlement::Unspecified => detail_item("Do zapłaty", "—".into(), 1),
+        Settlement::Amount { label, value } => copy_field(label, value.clone(), 1),
+        Settlement::Inconsistent => text("Niespójne dane rozliczenia. Sprawdź fakturę w PDF.")
+            .size(16)
+            .width(Length::FillPortion(1))
+            .into(),
+    }
+}
+
+fn account_row(
+    value: String,
+    bank: String,
+    settlement: Option<&Settlement>,
+) -> Element<'_, Message> {
     responsive(move |size| {
         let column_width = ((size.width - 48.0) / 3.0).max(0.0);
         let account_width = column_width + 24.0;
-        let input_width = (value.chars().count() as f32 * 10.0 + 24.0)
-            .clamp(80.0, 480.0)
-            .min((account_width - 81.0).max(0.0));
+        let field = copy_control("Rachunek", &value, account_width - 8.0);
 
-        let field = column![
-            text("Rachunek").size(16).font(label_font()),
-            row![
-                text_input("", &value)
-                    .on_input(|_| Message::Ignore)
-                    .width(input_width),
-                button("Kopiuj")
-                    .width(65)
-                    .on_press(Message::Copy(value.clone()))
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center)
-        ]
-        .spacing(5);
-        row![
+        let mut fields = row![
             container(field)
                 .width(account_width)
                 .padding(iced::Padding {
@@ -76,8 +81,14 @@ fn account_row<'a>(value: String, bank: String) -> Element<'a, Message> {
                     ..Default::default()
                 }),
             detail_item("Bank", bank.clone(), 1)
-        ]
-        .into()
+        ];
+        if let Some(settlement) = settlement {
+            fields = fields
+                .push(space().width(24))
+                .push(settlement_field(settlement));
+        }
+
+        fields.into()
     })
     .height(Length::Shrink)
     .into()
@@ -122,7 +133,7 @@ pub(super) fn invoice_details_panel<'a>(
         .map_or_else(|| "—".into(), |date| date.to_string());
 
     // Reserve both column gaps in spanning rows so every row shares the same grid.
-    let identity = column![
+    let mut identity = column![
         row![
             detail_item(role, name.clone(), 2),
             space().width(48),
@@ -151,6 +162,20 @@ pub(super) fn invoice_details_panel<'a>(
     ]
     .spacing(14);
 
+    if !parsed.corrected_numbers.is_empty() || parsed.correction_reason.is_some() {
+        let original = if parsed.corrected_numbers.is_empty() {
+            space().width(Length::FillPortion(1)).into()
+        } else {
+            detail_item("Korekta do", parsed.corrected_numbers.join(", "), 1)
+        };
+        let reason = match &parsed.correction_reason {
+            Some(reason) => detail_item("Przyczyna korekty", reason.clone(), 2),
+            None => space().width(Length::FillPortion(2)).into(),
+        };
+
+        identity = identity.push(row![original, space().width(24), reason, space().width(24)]);
+    }
+
     let mut payment = column![
         row![
             detail_item("Płatność", parsed.payment_method.clone(), 1),
@@ -166,13 +191,21 @@ pub(super) fn invoice_details_panel<'a>(
     }
 
     if parsed.accounts.is_empty() {
-        payment = payment.push(detail_item("Rachunek", "Brak w fakturze".into(), 1));
+        payment = payment.push(
+            row![
+                detail_item("Rachunek", "Brak w fakturze".into(), 1),
+                space().width(Length::FillPortion(1)),
+                settlement_field(&parsed.settlement)
+            ]
+            .spacing(24),
+        );
     }
 
-    for account in &parsed.accounts {
+    for (index, account) in parsed.accounts.iter().enumerate() {
         payment = payment.push(account_row(
             display_account(&account.number).to_string(),
             account.bank_name.clone().unwrap_or_else(|| "—".into()),
+            (index == 0).then_some(&parsed.settlement),
         ));
     }
 
@@ -197,8 +230,16 @@ pub(super) fn invoice_details_panel<'a>(
         "Produkt / usługa",
         "Jedn.",
         "Ilość",
-        "Cena netto",
-        "Netto",
+        if parsed.has_gross_prices {
+            "Cena"
+        } else {
+            "Cena netto"
+        },
+        if parsed.has_gross_prices {
+            "Wartość"
+        } else {
+            "Netto"
+        },
         "VAT",
         "Stawka",
     ];
@@ -218,12 +259,12 @@ pub(super) fn invoice_details_panel<'a>(
     for line in &parsed.lines {
         let mut item = row![].spacing(8);
 
-        for (i, value) in line.iter().enumerate() {
-            item = item.push(
-                text(value.as_str())
-                    .size(16)
-                    .width(Length::FillPortion(if i == 0 { 3 } else { 1 })),
-            );
+        for (i, value) in line.cells().into_iter().enumerate() {
+            item = item.push(text(value).size(16).width(Length::FillPortion(if i == 0 {
+                3
+            } else {
+                1
+            })));
         }
 
         products = products
