@@ -184,7 +184,7 @@ pub fn invoice_view(xml: &str) -> Result<InvoiceView> {
         .filter_map(bank_account)
         .collect();
 
-    let lines = fa
+    let mut lines: Vec<[String; 7]> = fa
         .children()
         .filter(|n| n.has_tag_name("FaWiersz"))
         .map(|n| {
@@ -199,6 +199,29 @@ pub fn invoice_view(xml: &str) -> Result<InvoiceView> {
             ]
         })
         .collect();
+
+    for order in fa.children().filter(|n| n.has_tag_name("Zamowienie")) {
+        for line in order
+            .children()
+            .filter(|n| n.has_tag_name("ZamowienieWiersz"))
+        {
+            let label = if child_text(line, "StanPrzedZ") == "1" {
+                "Zamówienie — przed korektą"
+            } else {
+                "Zamówienie"
+            };
+
+            lines.push([
+                format!("{label}: {}", child_text(line, "P_7Z")),
+                child_text(line, "P_8AZ"),
+                child_text(line, "P_8BZ"),
+                child_text(line, "P_9AZ"),
+                child_text(line, "P_11NettoZ"),
+                child_text(line, "P_11VatZ"),
+                vat_rate_label(&child_text(line, "P_12Z")),
+            ]);
+        }
+    }
 
     let vat_values: Vec<_> = fa
         .children()
@@ -267,6 +290,34 @@ pub fn invoice_view(xml: &str) -> Result<InvoiceView> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displays_order_lines_and_marks_values_before_correction() {
+        let xml = r#"<Faktura xmlns="urn:test"><Fa><Zamowienie>
+            <ZamowienieWiersz><P_7Z>Przykładowy produkt</P_7Z><P_8AZ>szt.</P_8AZ>
+                <P_8BZ>10</P_8BZ><P_9AZ>5.00</P_9AZ>
+                <P_11NettoZ>50.00</P_11NettoZ><P_11VatZ>11.50</P_11VatZ>
+                <P_12Z>23</P_12Z><StanPrzedZ>1</StanPrzedZ></ZamowienieWiersz>
+            <ZamowienieWiersz><P_7Z>Przykładowy produkt</P_7Z><P_8BZ>8</P_8BZ>
+                </ZamowienieWiersz>
+        </Zamowienie></Fa></Faktura>"#;
+        let lines = invoice_view(xml).unwrap().lines;
+
+        assert_eq!(
+            lines[0],
+            [
+                "Zamówienie — przed korektą: Przykładowy produkt",
+                "szt.",
+                "10",
+                "5.00",
+                "50.00",
+                "11.50",
+                "23%"
+            ]
+        );
+        assert_eq!(lines[1][0], "Zamówienie: Przykładowy produkt");
+        assert_eq!(lines[1][2], "8");
+    }
 
     #[test]
     fn payment_methods_match_pdf_generator_labels() {
